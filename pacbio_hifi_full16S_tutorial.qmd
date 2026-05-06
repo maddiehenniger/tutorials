@@ -1,0 +1,518 @@
+---
+title: "PB_HiFi_16S_pipeline"
+author: "madison henniger"
+format: html
+---
+
+# Full 16S rRNA Gene Sequencing Analysis: Using DADA2 
+
+This tutorial is intended for full-length PacBio HiFi 16S rRNA gene sequences. This tutorial expands on those available at https://benjjneb.github.io/LRASManuscript/LRASms_fecal.html and suggestions provided on the DADA2 GitHub (https://github.com/benjjneb/dada2), such as seen here (https://github.com/benjjneb/dada2/issues/2049) and here (https://github.com/benjjneb/dada2/issues/2107). When parameters are modified, I will try to link the forum discussion for why I've suggested something!
+
+This pipeline tries to stay within the R environment to prevent potential confusion, but some tasks may be performed outside of R and imported in to improve efficiency. We will focus on using DADA2 with a handoff to phyloseq for downstream analysis, but other packages are available and the following is only based on what I've had experience with using.
+
+If you're generating Kinnex sequences (or even very deeply sequenced samples with other PacBio technologies), there are some issues currently with DADA2. DADA2 was meant to handle short read amplicon sequences, and is (being actively) extended to accomodate long read PacBio sequences. Unfortunately at this time, it appears that even the binned Kinnex reads are producing a tremendous amount of data that the DADA2 algorithms are not entirely capable of handling. In the case that you're trying to run this pipeline to generate amplicon sequence variants and it is taking a lot of time/doesn't seem quite right, I would recommend trying other resources. (See https://github.com/benjjneb/dada2/issues/1892 for more details).
+
+If you feel more comfortable running these data in QIIME2, you may also do so - keep in mind that there are a few parameters that are unavailable for tuning, such as potentially band sizes (https://forum.qiime2.org/t/dada2-pairwise-alignments-parameter-tuning/30243/5), but you should do what you feel you understand the best! 
+
+Finally, I would like to stress that DADA2 is consistently being developed to handle a wider variety of datasets, and this tutorial intends to be informative but will likely not fit all cases. I try to note any specific issues that I've experienced throughout data analyses, but also tried to anticipate those that others may experience. As tools improve, I imagine some of the parameters and suggestions made throughout this mini tutorial will become antiquated. Please feel free to suggest modifications based on your experience to improve this tutorial. 
+
+Good luck!
+Maddie
+
+## Install libraries
+
+These are commented out so that the user may select which packages they would like to install. 
+
+```{r install_libraries}
+# install.packages("devtools")
+# library("devtools")
+# devtools::install_github("benjjneb/dada2", ref="v1.16") # change the ref argument to get other versions
+# if (!require("BiocManager", quietly = TRUE))
+#     install.packages("BiocManager")
+# library(BiocManager)
+# BiocManager::install("phyloseq")
+# install.packages("vegan")
+# devtools::install_github("pmartinezarbizu/pairwiseAdonis/pairwiseAdonis")
+# BiocManager::install("microbiome")
+# install.packages("FactoMineR")
+# install.packages("factoextra")
+# install.packages("tidyverse")
+# BiocManager::install("biobakery/maaslin3")
+# BiocManager::install("ANCOMBC")
+```
+
+## Open libraries
+
+I recommend recording package versions printed after running this for manuscript reporting and improving reproducibility.
+
+```{r open_libraries}
+set.seed(123)
+library(dada2); packageVersion("dada2")
+library(phyloseq); packageVersion("phyloseq")
+library(vegan); packageVersion("vegan")
+library(pairwiseAdonis); packageVersion("pairwiseAdonis")
+library(microbiome); packageVersion("microbiome")
+library(FactoMineR); packageVersion("FactoMineR")
+library(factoextra); packageVersion("factoextra")
+library(tidyverse); packageVersion("tidyverse")
+library(maaslin3); packageVersion("maaslin3")
+library(ANCOMBC); packageVersion("ANCOMBC")
+```
+
+## Import data
+
+We need to tell R where to locate our files. I first define the directory/folder that contains the samples. In this example, the files are located in a directory called `samples`. After we define the directory containing all of the samples, we can then specify the names of the files. In this example, all of my samples have the pattern `.fastq`. Defining a pattern allows us to ignore other files that may be present in the directory that do not end in `.fastq`. 
+
+I then define my primers - the examples provided use 27F and 1492R, but please validate that those primers match what was used in your experiment and change as appropriate.
+
+Please also validate that your sequences have been demultiplexed.
+
+```{r import_data}
+# Define where the samples are located
+sample_path <- "~/path/to/samples"
+# Store file names for the reads
+fns16 <- list.files(sample_path, pattern = ".fastq", full.names = TRUE)
+# Define your primers
+## Forward primers
+FORWARD_27F <- "AGAGTTTGATCMTGGCTCAG" # This is what I used for 27F
+## Reverse primers
+REVERSE_1492R <- "TACGGYTACCTTGTTAYGACTT" # This is what I used for 1492R
+## Reverse complements
+rc <- dada2:::rc 
+```
+
+## Data filtering
+
+### Remove primers
+
+We will remove primers and orient reads (although sometimes this is done in pre-processing steps, so confirm with your bioinformaticist or sequencing technicians to not repeat unnecessary steps). The default number of allowed mismatches in primer sequences is 2 in `removePrimers()`, so if you want to be more/less stringent you'll want to adjust the `max.mismatch` parameter.
+
+This will result in the primer-filtered sequences per samples being copied into a directory called "no_primers" within your initial directory.
+
+```{r remove_primers}
+filtered_primers_path <- file.path(sample_path, "no_primers", basename(fns16))
+filtered_primers <- removePrimers(fns16, filtered_primers_path, primer.fwd = FORWARD_27F, primer.rev = dada2:::rc(REVERSE_1492R), orient = TRUE, verbose = TRUE)
+```
+
+#### Assess primer-filtered length distribution
+
+You do not have to run this section. Dependent on your number of sequences, this may take a long time to compute. If you're comfortable outside of R, it would likely be easier to run something like SeqKit to get an idea of sequence length distributions. However, I've included it in the code anyways to align with the DADA2 tutorial. If you'd like to opt to run SeqKit instead, you may navigate into the primer-filtered directory (which would be called `no_primers` as previously generated), and run the following in an appropriately formatted SBATCH script on a HPC:
+
+`apptainer exec https://depot.galaxyproject.org/singularity/seqkit%3A2.13.0--he881be0_0 seqkit stats -a *fastq > primer_filtered_stats.tsv`
+
+This would print all stats generated by SeqKit into a file called `primer_filtered_stats.tsv`, which may be examined on a by-sampel basis for the number of sequences generated, minimum sequence lengths, mean sequence lengths, maximum sequence lengths, quality metrics, and GC content, for example.
+
+```{r assess_primer_filt_lengths}
+# Find out the length of sequences
+lens.fn16 <- lapply(fns16, function(fn) nchar(getSequences(fn)))
+lens16 <- do.call(c, lens.fn16) 
+lens.df.16 <- as.data.frame(lens16) # Make into a data frame
+
+# Example: Pull out sequences with greater than 1,800 bp 
+lens.df.16 %>% 
+  dplyr::count(lens16 > 1800) %>% 
+  View()
+# Example: Pull out sequences with less than 1,200 bp
+lens.df.16 %>% 
+  dplyr::count(lens16 < 1200) %>% 
+  View()
+
+ggplot(data = lens.df.16, mapping = aes(x = lens16)) +
+  geom_histogram() +
+  # scale_x_continuous(breaks = seq(0,6000, 250)) + # This is commented out, but you can add breaks to better see sequence lenght distribution by modifying the x axis breaks - in this case, I said go from 0 to 6,000 bp in increments of 250 bp
+  theme_bw()
+```
+
+### Perform length and quality filtering 
+
+We will now filter based on length and quality across all samples. We will use the primer-filtered sequences to generate the quality/length-filtered sequences. The filtered sequences will be populated into a directory called `filtered`.
+
+In this example, we run `filterAndTrim` to filter for `minQ = 3`: (default 0, after truncation, reads containing a quality score less than minQ will be discarded); `minLen = 1200`: (default 20, remove reads with length less than minLen; this is enforced after trimming and truncation); `maxLen = 1800`: (no maximum default, remove reads with lenght greater than maxLen, maxLen is enforced before trimming and truncation); `maxN = 0`: (default 0, after truncation, sequences with more than maxN Ns will be discarded; dada does not allow Ns); `rm.phix = FALSE`: (default TRUE; if TRUE, discard reads that match against the phiX genome); `maxEE = 2`: (default no EE filtering, after truncaiton, reads with higher than maxEE "expected errors" will be discarded; expected errors are calculated from the nominal definition of the quality score: EE = sum(10^(-Q/10))).
+
+You will likely want to adjust your `minLen` and `maxLen` values, but dependent on the number of sequences lost, you can also permit more expected errors (`maxEE`). The `minQ = 3` was followed per the PacBio HiFi tutorial. 
+
+
+```{r}
+filts16 <- file.path(sample_path, "no_primers", "filtered", basename(fns16))
+track16 <- filterAndTrim(filtered_primers_path, filts16, minQ = 3, 
+                         minLen = 1200, 
+                         maxLen = 1800, 
+                         maxN = 0, 
+                         rm.phix = FALSE,
+                         maxEE = 2)
+```
+
+#### Assess quality and sequences
+
+We're going to look at the output from filtering and trimming - again, since these sequences are retained in `filtered`, you could also opt to run another tool to assess sequencing statistics outside of R. But we're going to generate some quality plots to see if there's anything that looks strange as well. 
+
+If you are running many many samples, even more than ~5 for example, I would recommend generating quality plots outside of R. However, I provide an example of how to generate them here as well. 
+
+```{r assess_quality_plots}
+# Look at the output of filterAndTrim
+print(track16) 
+# Plot quality profiles for ALL SAMPLES - do NOT do this if you have a ton of samples! The plots will be difficult to read and very time consuming to produce
+plotQualityProfile(filts16)
+# Plot quality profiles for a handful of samples at a time ...
+plotQualityProfile(filts16)[1:5] # Plots for samples 1-5, for example
+```
+
+## Run DADA2 to identify amplicon sequence variants 
+
+Sequences will be dereplicated and then used to estimate the errors across samples. Then, sequences will be denoised to produce amplicon sequence variants. 
+
+Note that this is a mimic of the PacBio fecal tutorial steps. They have the steps separated into dereplication (`derepFastq`), then learning errors (`learnErrors`), and then the DADA algorithm for denoising (`dada`). Note that you do not necessarily need to perform `derepFastq` first - you can feed the filtered FASTQ files directly to `learnErrors` (see https://github.com/benjjneb/dada2/issues/847). This can potentially improve processing as suggested by the developer, where he states ("Run the newest tutorial, in which you don't have a derepFastq step, but instead just run learnErrors on the filtered files directly. This will only load into memory the small number of samples needed for learning the errors, which should comfortably fit into memory. If memory is the issue, this should complete much faster."). I believe `learnErrors` can also multithread, and `derepFastq` does not. If you're interested in doing this instead, please check the subsection titled "Dereplicate and learn errors jointly", underneath these, and do not run the individual dereplication/learn error steps (skip those titled 'Dereplicate sequences' and 'Learn error rates'.
+
+Okay, finally about the DADA2 algorithm - some threads suggest that because learning errors can be sensitive to differences that occur between runs, it can be best to perform these steps separately for samples generated across runs and then merge back together before removing chimeras (see https://forum.qiime2.org/t/processing-multiple-runs-and-repeated-samples/30204 and https://github.com/benjjneb/dada2/issues/1830). I don't have code provided for this unfortunately, but want to make the user aware!
+
+### Dereplicate sequences
+
+We will dereplicate sequences. Keep in mind that DADA2 works best when you have duplication > 10% (see https://github.com/benjjneb/dada2/issues/1877 for more details), that is if the number of unique sequences is greater than 0.9 multiplied by the number of reads, DADA2 should not be used. There are possibly workarounds for this, see https://github.com/benjjneb/dada2/issues/2032. As the `verbose = TRUE` will print the number of uniques, it's worthwhile calculating the degree of replication for a handful. 
+
+```{r dada2_derep}
+derep_16s <- derepFastq(filts16s, verbose = TRUE)
+```
+
+### Learn error rates
+
+Before you run this step, you must know if you have binned quality scores. If your sequences were generated on new machines, you likely have binned quality scores - this is done to dramatically reduce file storage sizes. You can tell if you have binned quality scores by running `less` on your file within the command line to see if you have many values for quality information (not binned), or only a few (binned). This applies to both PacBio and Illumina datasets, but we'll have to modify bins for PacBio usage. See https://github.com/benjjneb/dada2/issues/1307 for more details.
+
+```{r make_bins}
+binnedQs <- c(3, 10, 17, 22, 27, 35, 40)
+binnedQualErrfun <- makeBinnedQualErrfun(binnedQs)
+```
+
+This is one of the most computationally intensive steps during the DADA2 pipeline. We will use the quality error function generated prior to make our error estimation plots. This is not necessarily the only way, and dependent on your desire and resource utilization, you may be able to search through the Issues tab on the DADA2 GitHub to view more potential approaches.
+
+If this step is taking a tremendous amount of time, consider the following:
+* Modifying band size to the default 16 - there are some pros and cons to this but it will speed it up a lot (https://github.com/benjjneb/dada2/issues/2005) (note below - 1)
+* Subsampling your primer and quality filtered sequences, so that only a subset of total reads will be used for learning errors (https://github.com/benjjneb/dada2/issues/1882)
+
+(1) Note about the band sizes - the default is 16, and they recommend increasing it to 32 to deal with increased indel rates. This is also recommended when looking at ITS data or 454 sequencing (albeit more rare now). However, they do say you can remove the parameter if it's too time consuming, so I would say it's more of a data-dependent parameter than an absolute necessity.
+
+```{r learn_errors}
+errors_16s <- learnErrors(derep_16s, errorEstimationFunction = binnedQualErrfun,
+                          BAND_SIZE = 32, 
+                          multithread = TRUE)
+```
+
+We can view the errors to see if anything strange is going on.
+
+```{r plot_errors}
+plotErrors(errors_16s)
+```
+
+#### Dereplicate and learn errors jointly
+
+Instead of performing dereplication first and then learn errors, we can feed `learnErrors` the filtered files and let it perform dereplication as it learns errors. Keep in mind if you have to perform subsampling for learnErrors to properly function, this would mean that only the sequences that were subsampled will be dereplicated. I only recommend this in the case you're extremely limited on memory or the process is taking a very very long time to run. As stated in the other section, you may modify the `BAND_SIZE` parameter to 16 to also reduce computational time. See https://github.com/benjjneb/dada2/issues/847 for the initial suggestion (same as the initial link provided above).
+
+```{r joint_derep_learn_errors}
+errors_16s <- learnErrors(filts16, errorEstimationFunction = binnedQualErrfun,
+                          BAND_SIZE = 32, 
+                          multithread = TRUE)
+```
+
+In a similar manner, we can view the errors to see if anything strange is going on.
+
+```{r plot_errors}
+plotErrors(errors_16s)
+```
+
+##### Other alternate approaches for learning errors
+
+You may also try the following workaround - as described here (https://github.com/benjjneb/dada2/issues/938) - for Illumina data, although I have personally never tried it. Some report that it reports just as well, or potentially better, than the binned error method provided by the DADA2 developers.
+
+### Denoise to generate amplicon seqeunce variants
+
+```{r run_dada}
+dada_16s <- dada(derep_16s, err = errors_16s, BAND_SIZE = 32, multithread = TRUE)
+```
+
+Generate tables to track the number of reads that make it through the pipeline. This is a good step to evaluate if anything has gone really wrong - I generally would say I try to retain ~80% of my reads, but that's not always possible with some datasets.
+
+```{r track_reads}
+track_16s <- cbind(ccs=filtered_primers[,1], primers=filtered_primers[,2], filtered=track16[,2], denoised=sapply(dada_16s, function(x) sum(x$denoised)))
+```
+
+Make a sequence table.
+
+```{r make_sequence_table}
+seqtab_16s <- makeSequenceTable(dada_16s)
+dim(seqtab_16s)
+```
+
+### Check chimeric sequences
+
+We then can check the fraction of chimeric sequences present in the dataset. In the tutorial, the developers were more interested in assessing the number of chimeric sequences present in PacBio data rather than removing them. So, you'll notice that this is just telling you the number of chimeric sequences rather than actually removing them.
+
+```{r check_chimeras}
+bim_16s <- isBimeraDenovo(seqtab_16s, minFoldParentOverAbundance = 3.5, multithread = TRUE)
+table(bim_16s)
+sum(seqtab_16s[,bim_16s])/sum(seqtab_16s)
+```
+
+### Remove chimeric sequences
+
+If you're interested in removing chimeric sequences, you can perform the following step. This is not presented in the tutorial, but is an available feature. There are other methods, and you may check out what you'd prefer to use by typing `?removeBimeraDenovo`, but "consensus" is a good approach when you have many samples.
+
+```{r remove_chimeras}
+seqtab_16s_noChim <- removeBimeraDenovo(seqtab_16s, method = "consensus", multithread = TRUE)
+```
+
+If you decide to not remove chimeric sequences, just remember which sequence table (`seqtab_16s` or `seqtab_16s_noChim`) should be used for downstream steps.
+
+## Assign taxonomy
+
+The assign taxonomy section of this tutorial was updated on 4 May 2026. If you are accessing this at a later timepoint, you will need to validate whether the database version is appropriate for your analysis. As of now, the DADA2 developers have maintained taxonomic databases for DADA2 for the SILVA non-redundant genus and species-level databases. However, be aware that if you are interested in using SILVA v138.2 that they were inappropriate for the assignment of eukaryotic communities (there are a handful of eukaryotic 18S rRNAs included for contamination detection). 
+
+In order to assign taxonomy, we need to have access to a taxonomic database made for DADA2. See here: https://zenodo.org/records/14169026
+
+Since we intend to assign species-level taxonomy to full length 16S rRNA gene sequences, we should download the one labeled "silva_nr99_v138.2_toSpecies_trainset.fa.gz". Do not worry about the one called assignSpecies, or the other one that says toGenus. If you're only interested in assigning taxonomy to the genus level, I suppose you can use that one instead - but why not try the species level!
+
+You must then make sure that R can access this taxonomy database, so if you need to `wget` or `scp` it to your HPC because that is where you're running R, please be sure to do so!
+
+This code assumes that your taxonomic database is located in a directory within your current working directory called `tax/`. You can modify this as needed to direct it to the appropriate file. I also assume that you're using the chimera-filtered sequence table, so you may also change this to `seqtab_16s` if you did not perform chimera filtering.
+
+Note that this is a time consuming process. See https://github.com/benjjneb/dada2/issues/990 and https://github.com/benjjneb/dada2/issues/2049 for more details on taxonomic classification. In the past, they had recommended a `minBoot` of 80 for species level, but this may vary over datasets and time. Feel free to modify that value to your liking. Increasing the number of bootstraps should increase the accuracy of taxonomic classification, with the caveat that you don't want to waste time and computational resources. It is not recommended to use the `assignSpecies`, because it uses exact matching which is intended for short read sequencing and not long read sequencing.
+
+Finally, while I've set this up for a 16S analysis, you can also check out their other curated databases for 18S or other databases (GTDB, PR2, etc) that may be of interest. They also provide some code to make your own custom database, which is not described in the current tutorial.
+
+```{r assign_taxonomy}
+tax_16s <- assignTaxonomy(seqtab_16s_noChim, "/tax/silva_nr99_v138.2_toSpecies_trainset.fa.gz", minBoot = 80, multithread = TRUE)
+```
+
+## Import metadata
+
+At this step, we need to have some metadata sorted that is R-friendly. You can import this as a TSV or CSV file. I recommend that your TSV/CSV file is formatted with a column titled 'sampleID' which contains unique sample IDs for each sample and corresponds to the file names. I then recommend recording anything in a column that may be pertinent to your analysis, such as animal/individual IDs, treatment group/groups, day in sampling for longitudinal or multiple collection timepoints (I'd recommend doing this as a day in trial, if applicable, to reduce the need to convert date formats in R - but if you're R savvy already, please feel free to do what you feel most comfortable with!), or other random/fixed effects you'd like to consider in modeling. These are just examples, but it is much easier to have these already formatted properly before importing than to figure out things were improperly configured later. Keep in mind for categorical datasets that the data formatting is important for grouping - if you have treatments "a" and "b", making some "A" or "B" and "a" or "b" will result in "A" being grouped differently than "a"; if you make some treatments "a" and "a " with a space at the end, it will also group them differently. It's best to check your dataset for any of these potential errors before importing into R.
+
+You may adjust the separator parameter (`sep =`) to `\t` for TSV, or leave it as `,` for CSV. Once we import the dataset, we will look at it to make sure that everything looks right. If you run `glimpse(metadata)` and it looks wrong, consider importing using a different approach or evaluate if the separator is wrong.
+
+```{r import_metadata}
+metadata <- read.table("metadata.csv", header = TRUE, sep = ",")
+glimpse(metadata)
+# set the rownames to be the sampleIDs that should correspond to the sequenced sample file name without the .fastq(.gz) ending
+## If you have issues with this, make sure that your sampleID column is with the same capitalizations - if not, you can modify the code to match
+rownames(metadata) <- metadata$sampleID
+```
+
+## Build phyloseq object
+
+We are now going to make a phyloseq object, which will be a complex object that will hold our taxonomy table, count matrix, sample metadata, and optionally more.
+
+At this step, be sure that you use the correct sequence table (whether with or without chimera removal step).
+
+```{r make_phyloseq}
+# Merge the OTU table, sample data, sample names, and taxonomy table into a phyloseq object
+ps_16s <- merge_phyloseq(otu_table(seqtab_16s_noChim, taxa_are_rows = FALSE), sample_data(metadata), sample_names(sample_data), tax_table(tax_16s))
+# Pull names from taxonomic classification
+dna <- Biostrings::DNAStringSet(taxa_names(ps_16s))
+names(dna) <- taxa_names(ps_16s)
+ps_16s <- merge_phyloseq(ps_16s, dna)
+# Give the taxa names ASV numbers
+taxa_names(ps_16s) <- paste0("ASV", seq(ntaxa(ps_16s)))
+# Check how this all worked out - this will print some summary statisics about the number of ASVs and samples
+ps_16s
+```
+
+In the phyloseq object (`ps_16`) generated, some taxonomic levels will be labeled as NA because they are unassigned. I will optionally provide a way below to rename taxonomy to the last known taxonomic rank, which will be saved into a duplicated phyloseq object titled `ps_16s_renamed`. This way, you don't have to overwrite your other object that contains NAs, if you're interested in investigating them. However, if you have a very large phyloseq object that is consuming a lot of memory, you may overwrite it and regenerate it later if you decide you may need the NAs - up to you!
+
+```{r assign_last_known_rank}
+ps_16s_renamed <- ps_16s
+tax.clean <- data.frame(tax_table(ps_16s_renamed))
+for(i in 1:7){ tax.clean[,i] <- as.character(tax.clean[,i])}
+tax.clean[is.na(tax.clean)] <- ""
+for (i in 1:nrow(tax.clean)) {
+  if(tax.clean[i,2] == ""){
+    kingdom <- paste("Kingdom_", tax.clean[i,1], sep = "")
+    tax.clean[i,2:7] <- kingdom
+  } else if (tax.clean[i,3] == ""){
+    phylum <- paste("Phylum_", tax.clean[i,2], sep = "")
+    tax.clean[i, 3:7] <- phylum
+  } else if (tax.clean[i,4] == ""){
+    class <- paste("Class_", tax.clean[i,3], sep = "")
+    tax.clean[i, 4:7] <- class
+  } else if (tax.clean[i,5] == ""){
+    order <- paste("Order_", tax.clean[i,4], sep = "")
+    tax.clean[i, 5:7] <- order
+  } else if (tax.clean[i,6] == ""){
+    family <- paste("Family_", tax.clean[i,5], sep = "")
+    tax.clean[i, 6:7] <- family
+  } else if (tax.clean[i,7] == ""){
+    genus <- paste("Genus_", tax.clean[i,6], sep = "")
+    tax.clean[i, 7:7] <- genus
+  }
+}
+tax_table(ps_16s_renamed) <- as.matrix(tax.clean)
+```
+
+### Managing the phyloseq object
+
+The phyloseq package has a ton of handy skills for managing samples/etc, but many other packages have been built to improve how we perform data normalization and transformations as well. We'll touch on a few here as examples.
+
+#### Rarefaction
+
+You may desire to rarefy your samples - keep in mind that some people are big supporters of rarefaction, and other people are very anti rarefaction. It may be best to keep your justification in the back of your mind.
+
+Please look at the parameters available with `rarefy_even_depth()` to evaluate how you'd like to downsample.
+
+```{r optional_rarefy}
+# Make rarefaction curves
+rarecurve(t(otu_table(ps_16s_renamed)), step = 20, col = "blue", cex = 0.6, main = "Rarefaction Curve")
+# Rarefy data
+ps_16s_renamed_rarefied <- rarefy_even_depth(ps_16s_renamed) 
+```
+
+#### Perform centered logratio transformation
+
+If you're interested in transformating your data using a compositionally-aware approach (centered logratio (CLR) for example), we can use the `microbiome` package to perform a transformation on our phyloseq object. The handiness here is that it will automatically handle zeros (CLR/log/etc transformations usually cannot handle zero counts) and it prevents the user from making a mathematical or data frame orientation mistake. You can assess the other transformations available by looking at `?microbiome::transform`. You can also look at how the package handles zeros - for example, the CLR transform applies a pseudocount of min(relative abundance)/2 to exact zero relative abundance entries in OTU table before taking logs.
+
+```{r optional_clr_transformation}
+ps_16s_renamed_clr <- microbiome::transform(ps_16s_renamed, 'clr')
+```
+
+## Diversity measurements
+
+### Alpha diversity
+
+Singletons are removed during the DADA2 pipeline. It is not recommended to calculate alpha diversity measurements from the DADA2 data, since many alpha diversity measurements are reliant on the presence of singletons.
+
+If interested, I suggest that the user look through the issues forum on the DADA2 GitHub to try to find workarounds, although they are not included as I have not tested them myself. There may be ways to modify how pooling works on the `dada` step that has worked for previous users. I know this isn't quite a satisfactory response if you want to generate a-div metrics, but they are truly unreliable at this step and therefore not really biologically relevant for data interpretation :(
+
+See:
+
+Deng Y, Umbach AK, Neufeld JD. Nonparametric richness estimators Chao1 and ACE must not be used with amplicon sequence variant data. ISME J. 2024 Jan 8;18(1):wrae106. doi: 10.1093/ismejo/wrae106. PMID: 38869966; PMCID: PMC11208923.
+
+Kleine Bardenhorst S, Vital M, Karch A, Rübsamen N. Richness estimation in microbiome data obtained from denoising pipelines. Comput Struct Biotechnol J. 2022 Jan 10;20:508-520. doi: 10.1016/j.csbj.2021.12.036. PMID: 35070172; PMCID: PMC8762370.
+
+### Beta diversity
+
+#### Bray Curtis PCoA
+
+In this example for beta diversity, we'll transform our data to relative abundance first and calculate a Bray Curtis PCoA. Note that this is not considered a compositionally-aware approach, but was commonly used in literature so is provided below. You can look at other available methods by typing `?ordinate`.
+
+```{r beta_diversity_calculations}
+# Transform raw counts to relative abundance from the non-renamed phyloseq object
+ps.prop <- transform_sample_counts(ps_16s, function(otu) otu/sum(otu))
+# Ordinate using PCoA and calculating Bray Curtis distances
+ord.pcoa.bray <- ordinate(ps.prop, method = "PCoA", distance = "bray", na.rm = TRUE)
+# Now make the plot from the ordination, specifying the color as the variable of interest that we want to look at 
+BCps <- plot_ordination(ps.prop, ord.pcoa.bray, color = "VARIABLE_OF_INTEREST_NAME")
+# Plots and makes the theme (background color of the plot)
+BCps +
+  theme_bw()
+```
+
+I'll provide a little example for a way to look at if there are statistical differences in Bray Curtis estimates. The number of permutations here directly relates to your resultant p-value (more permutations can make an even smaller p-value), so do not place a lot of weight in "super significant" results here.
+
+```{r example_statistics}
+# Perform statistical analyses using a PERMANOVA
+ps_16s_bray <- phyloseq::distance(ps_16s, method = "bray")
+sample_df_16s <- data.frame(sample_data(ps_16s))
+# Run ADONIS with 999 permutations
+## This uses the R format of 'dependent variable ~ independent variable'
+## It should also be able to handle interaction effects
+adonis2(ps_16s_bray ~ VARIABLE_OF_INTEREST_NAME, data = sample_df_16s, permutations = 999)
+## If we wanted to test pairwise comparisons, you can put in the formula where I've supplied the `...`
+pairwise.adonis2(..., data = sample_df_16s, nperm = 999)
+```
+
+#### Principal components analysis (PCA)
+
+In this example, we'll use the CLR-transformed count matrix to generate a PCA, which is considered a more compositionally-aware approach for visualizing microbiome data. There's a lot of customization and different plotting options in the `FactoMineR` and related `factoextra` packages, so please feel free to check out their resources for additional plotting! 
+
+In this section, we'll perform PCA and then show examples of coloring by catagorical and continuous data, so that we can see which variables may impact our dataset. 
+
+```{r make_pca}
+# Pull out the CLR-transformed count matrix
+ps_16s_renamed_clr_matrix <- as(otu_table(ps_16s_renamed_clr), "matrix")
+# Pull out the sample data 
+ps_16s_renamed_clr_sample_data <- as.data.frame(sample_data(ps_16s_renamed_clr))
+# Now make the PCA
+ps_16s_renamed_clr_pca <- FactoMineR::PCA(ps_16s_renamed_clr_matrix, graph = FALSE) # Decide if scale = TRUE or scale = FALSE
+# And now plot by individuals
+## In this first example, we're going to color by a categorical factor that is called `treatmentGroup`
+fviz_pca_ind(ps_16s_renamed_clr_pca, habillage = ps_16s_renamed_clr_sample_data$treatmentGroup, addEllipses = TRUE, labels = FALSE)
+## In this second example, we're going to color by a continuous factor that is called `averageDailyGain`
+fviz_pca_ind(ps_16s_renamed_clr_pca,
+             col.ind = ps_16s_renamed_clr_sample_data$averageDailyGain,
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+             repel = TRUE,
+             label = FALSE)
+# We can also make scree plots
+fviz_screeplot(ps_16s_renamed_clr_pca, ncp = 10)
+```
+
+##### Adding library size
+
+I wanted to add a little section on how you could check the impact of sequencing depth on PCs. The reason we'd be interested in doing something like this is to make sure that our results won't be skewed by technical biases and instead be true data interpretation. If this plot doesn't show that sequencing depth impacts results, that doesn't mean there couldn't be other reasons, but it's just one way to check it out. Consider that results could vary if sequenced across multiple runs, 
+
+We'll pull out the sample sums BEFORE we did any transformations - this makes sense because the CLR-transformed sample sums don't really mean anything added together anymore. As said in other sections, regardless of the approach you take, be sure to check that you're using the right phyloseq object. If this doesn't work, please investigate if sampleID headers were generated/merged correctly.
+
+```{r add_sequencing_depth_to_pca}
+# Pull out the library sizes before we transformed data
+library_sizes <- sample_sums(ps_16s_renamed)
+# Make sure it's a data frame for merging
+library_sizes <- as.data.frame(library_sizes)
+# Merge this with the metadata - hopefully the sampleID column exists between these both, but troubleshoot if not to perform proper merging
+ps_16s_renamed_clr_sample_data <- full_join(ps_16s_renamed_clr_sample_data, library_sizes, by = "sampleID")
+# Now we can use the PCs generated above and color by library size
+fviz_pca_ind(ps_16s_renamed_clr_pca,
+             col.ind = ps_16s_renamed_clr_sample_data$library_sizes,
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+             repel = TRUE,
+             label = FALSE)
+```
+
+## Differential abundance analyses
+
+This is where it's a bit more difficult to suggest how to proceed with data analyses, since everyone is often looking for different things for their stats. I'll make a few recommendations and do my best to try to point to some resources, but my recommendation does not mean it's the best fit for your data or that you have to use it. Please use whatever provides you the most robust statistical analysis!
+
+I'd like to recommend the interested reader to check out:
+
+Nearing, J.T., Douglas, G.M., Hayes, M.G. et al. Microbiome differential abundance methods produce different results across 38 datasets. Nat Commun 13, 342 (2022). https://doi.org/10.1038/s41467-022-28034-z
+
+Cappellato M, Baruzzo G, Di Camillo B (2022) Investigating differential abundance methods in microbiome data: A benchmark study. PLOS Computational Biology 18(9): e1010467. https://doi.org/10.1371/journal.pcbi.1010467
+
+Before we begin here, I have not personally tried out all of the differential abundance tools - my experience has mostly been with MaAsLin2 and ANCOMBC/ANCOMBC2. However, MaAsLin2 has been updated to MaAsLin3, so I've provided updated links below.
+
+The MaAsLin3 tutorial can be found here: https://www.bioconductor.org/packages//release/bioc/vignettes/maaslin3/inst/doc/maaslin3_tutorial.html
+and here is their GitHub: https://github.com/biobakery/maaslin3
+and here is the citation:
+Nickols, W.A., Kuntz, T., Shen, J. et al. MaAsLin 3: refining and extending generalized multivariable linear models for meta-omic association discovery. Nat Methods 23, 554–564 (2026). https://doi.org/10.1038/s41592-025-02923-9
+
+The ANCOMBC2 tutorial can be found here: https://bioconductor.org/packages/release/bioc/vignettes/ANCOMBC/inst/doc/ANCOMBC2.html
+
+And here is the citation for ANCOMBC:
+Lin, H., Peddada, S.D. Multigroup analysis of compositions of microbiomes with covariate adjustments and repeated measures. Nat Methods 21, 83–91 (2024). https://doi.org/10.1038/s41592-023-02092-7
+
+One of the most important parts of this bit is to make sure your downloaded package version for whichever differential abundance tool you'd like to use is on the correct version for the tutorial/analysis/updated features you'd like to use. Sometimes that requires installing from GitHub instead of the standard `install.packages()` or whatnot, so just double check your versions.
+
+I think that I personally found MaAsLin easier to learn starting with, but also appreciated some of the differences between MaAsLin and ANCOMBC2, so please test out whatever works best for you!
+
+# Citations
+
+These are provided to be helpful but not comprehensive - please be sure to cite the appropriate sources in your own manuscript! Also, this does not provide citations for all of the tools used in the analysis - please type `citation('packageName')` to find the appropriate package citations.
+
+Benjamin J Callahan, Joan Wong, Cheryl Heiner, Steve Oh, Casey M Theriot, Ajay S Gulati, Sarah K McGill, Michael K Dougherty, High-throughput amplicon sequencing of the full-length 16S rRNA gene with single-nucleotide resolution, Nucleic Acids Research, Volume 47, Issue 18, 10 October 2019, Page e103, https://doi.org/10.1093/nar/gkz569
+* Demonstrates that DADA2 works with PacBio data
+
+McMurdie PJ, Holmes S (2013) phyloseq: An R Package for Reproducible Interactive Analysis and Graphics of Microbiome Census Data. PLOS ONE 8(4): e61217. https://doi.org/10.1371/journal.pone.0061217
+* Using phyloseq
+
+Callahan, B., McMurdie, P., Rosen, M. et al. DADA2: High-resolution sample inference from Illumina amplicon data. Nat Methods 13, 581–583 (2016). https://doi.org/10.1038/nmeth.3869
+* Using DADA2
+
+## Not directly relevant, but other helpful citations
+
+Benjamin J Callahan, Paul J McMurdie, Susan P Holmes, Exact sequence variants should replace operational taxonomic units in marker-gene data analysis, The ISME Journal, Volume 11, Issue 12, December 2017, Pages 2639–2643, https://doi.org/10.1038/ismej.2017.119
+* Using ASVs (described as exact sequence variants here) instead of operational taxonomic units (OTUs)
+
+Full-length 16S rRNA gne sequencing by PacBio improves taxonomic resolution in human microbiome samples
+Buetas et al., 2024 (BMC Genomics); https://link.springer.com/article/10.1186/s12864-024-10213-5#Abs1
+* Title states most of the conclusions there
+
+Gloor GB, Macklaim JM, Pawlowsky-Glahn V and Egozcue JJ (2017) Microbiome Datasets Are Compositional: And This Is Not Optional. Front. Microbiol. 8:2224. doi: 10.3389/fmicb.2017.02224
+* A common citation for discussing compositional data approaches - there are more recent papers discussing as well
+
+McMurdie PJ, Holmes S (2014) Waste Not, Want Not: Why Rarefying Microbiome Data Is Inadmissible. PLOS Computational Biology 10(4): e1003531. https://doi.org/10.1371/journal.pcbi.1003531
+* For the argument against rarefaction, although there are papers also arguing for rarefaction so please keep that in mind
